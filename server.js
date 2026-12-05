@@ -9,6 +9,29 @@ const PORT = Number(process.env.PORT || 5555);
 const API_TOKEN = (process.env.API_TOKEN || "").trim();
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || "").trim().replace(/\/$/, "");
 
+const CACHE_TTL_MS = 3 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 200;
+const searchCache = new Map();
+const trackInfoCache = new Map();
+
+function getCached(map, key) {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    map.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCached(map, key, value, ttlMs = CACHE_TTL_MS) {
+  if (map.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
 function json(res, status, body) {
   if (res.headersSent) return res.end();
   const payload = JSON.stringify(body);
@@ -55,23 +78,36 @@ function trackToSong(track) {
 }
 
 async function searchTracks(query) {
+  const cacheKey = query.toLowerCase();
+  const cached = getCached(searchCache, cacheKey);
+  if (cached) return cached;
+
   const response = await scdl.search({ query, resourceType: "tracks", limit: 10 });
   const collection = Array.isArray(response) ? response : response?.collection;
   if (!Array.isArray(collection)) return [];
-  return collection
+  const songs = collection
     // The endpoint itself searches tracks; some API responses omit `kind`.
     .filter((item) => item && item.streamable !== false)
     .map(trackToSong)
     .filter(Boolean)
     .slice(0, 5);
+
+  setCached(searchCache, cacheKey, songs);
+  return songs;
 }
 
 async function getTrackInfo(id) {
-  const numericId = Number(trackId(id));
+  const normalizedId = trackId(id);
+  const cached = getCached(trackInfoCache, normalizedId);
+  if (cached) return cached;
+
+  const numericId = Number(normalizedId);
   const tracks = await scdl.getTrackInfoByID([numericId]);
   const track = Array.isArray(tracks) ? tracks[0] : null;
   if (!track || !track.permalink_url) throw new Error("SoundCloud track not found or unavailable");
-  return scdl.getInfo(track.permalink_url);
+  const info = await scdl.getInfo(track.permalink_url);
+  setCached(trackInfoCache, normalizedId, info);
+  return info;
 }
 
 async function getPlayableTrack(id) {
@@ -87,31 +123,52 @@ function startMp3Stream(req, res, id) {
   let source = null;
   let ffmpeg = null;
   let settled = false;
+  let headerSent = false;
+
+  const cleanup = () => {
+    if (source && !source.destroyed) source.destroy();
+    if (ffmpeg && !ffmpeg.killed) ffmpeg.kill("SIGKILL");
+  };
+
   const fail = (error) => {
     if (settled) return;
     settled = true;
     console.error("SoundCloud MP3 stream failed:", error?.message || error);
-    if (source && !source.destroyed) source.destroy();
-    if (ffmpeg && !ffmpeg.killed) ffmpeg.kill("SIGKILL");
-    if (!res.headersSent) json(res, 502, { err: -1, msg: "Unable to create MP3 audio stream" });
-    else res.destroy();
+    cleanup();
+    if (!headerSent && !res.headersSent) {
+      json(res, 502, { err: -1, msg: "Unable to create MP3 audio stream" });
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  };
+
+  const ensureAudioHeader = () => {
+    if (headerSent || res.headersSent || res.writableEnded || settled) return;
+    headerSent = true;
+    res.writeHead(200, {
+      "content-type": "audio/mpeg",
+      "cache-control": "no-store",
+      "content-disposition": "inline; filename=music.mp3",
+      "x-content-type-options": "nosniff",
+    });
   };
 
   getPlayableTrack(id).then(async (info) => {
     if (settled || res.destroyed) return;
     if (!ffmpegPath) throw new Error("FFmpeg binary is unavailable");
-    // Let soundcloud-downloader fetch and join the HLS segments. FFmpeg only
-    // transcodes that byte stream, avoiding its own long-lived playlist reader.
+
     source = await scdl.download(info.permalink_url, false);
     if (settled || res.destroyed) {
       if (source && !source.destroyed) source.destroy();
       return;
     }
+
     ffmpeg = spawn(ffmpegPath, [
       "-hide_banner", "-loglevel", "error",
       "-i", "pipe:0",
       "-vn", "-ac", "1", "-ar", "24000",
       "-codec:a", "libmp3lame", "-b:a", "128k",
+      "-flush_packets", "1",
       "-f", "mp3", "pipe:1",
     ], { stdio: ["pipe", "pipe", "pipe"] });
 
@@ -119,7 +176,18 @@ function startMp3Stream(req, res, id) {
     source.on("error", fail);
     source.on("end", () => console.log("SoundCloud HLS byte stream ended for track " + trackId(id)));
     ffmpeg.stdin.on("error", fail);
-    ffmpeg.stdout.pipe(res);
+
+    ffmpeg.stdout.on("data", (chunk) => {
+      if (settled || res.destroyed) return;
+      ensureAudioHeader();
+      if (!res.writableEnded && !res.write(chunk)) {
+        ffmpeg.stdout.pause();
+        res.once("drain", () => {
+          if (!settled && ffmpeg && !ffmpeg.killed) ffmpeg.stdout.resume();
+        });
+      }
+    });
+
     ffmpeg.stderr.on("data", (chunk) => console.error("ffmpeg:", chunk.toString().trim()));
     ffmpeg.on("error", fail);
     ffmpeg.on("close", (code) => {
@@ -128,29 +196,34 @@ function startMp3Stream(req, res, id) {
       console.log("SoundCloud FFmpeg exited for track " + trackId(id) + ", code=" + code);
       if (code !== 0) {
         console.error("SoundCloud MP3 stream failed: FFmpeg exited with code " + code);
-        if (!res.headersSent) json(res, 502, { err: -1, msg: "Unable to transcode SoundCloud audio" });
-        else res.destroy();
+        if (!headerSent && !res.headersSent) {
+          json(res, 502, { err: -1, msg: "Unable to transcode SoundCloud audio" });
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
         return;
       }
-      if (!res.headersSent) {
+      if (!headerSent && !res.headersSent) {
         json(res, 502, { err: -1, msg: "SoundCloud returned an empty audio stream" });
         return;
       }
       if (!res.writableEnded) res.end();
     });
-    res.writeHead(200, {
-      "content-type": "audio/mpeg",
-      "cache-control": "no-store",
-      "content-disposition": "inline; filename=music.mp3",
-      "x-content-type-options": "nosniff",
-    });
-    res.on("close", () => {
-      if (!res.writableEnded && !settled && ffmpeg && !ffmpeg.killed) {
+
+    req.on("close", () => {
+      if (!settled) {
         settled = true;
-        if (source && !source.destroyed) source.destroy();
-        ffmpeg.kill("SIGKILL");
+        cleanup();
       }
     });
+
+    res.on("close", () => {
+      if (!res.writableEnded && !settled) {
+        settled = true;
+        cleanup();
+      }
+    });
+
     source.pipe(ffmpeg.stdin);
   }).catch(fail);
 }
