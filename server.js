@@ -97,16 +97,13 @@ async function searchTracks(query) {
         .filter((item) => item && item.streamable !== false)
         .map(trackToSong)
         .filter(Boolean)
-        .slice(0, 2); // Lấy tối đa 2 bài SoundCloud
+        .slice(0, 2);
     })
     .catch(() => []);
 
-  // Luôn gọi tìm kiếm YouTube song song (lấy 3 bài)
   const ytPromise = searchYoutube(query, 3);
 
-  const [scSongs, ytSongs] = await Promise.all([scPromise, ytPromise]);
-  
-  // Đưa kết quả YouTube lên đầu (hoặc đổi thành [...scSongs, ...ytSongs] nếu muốn SoundCloud trước)
+  const [ytSongs, scSongs] = await Promise.all([ytPromise, scPromise]);
   const songs = [...ytSongs, ...scSongs];
 
   if (songs.length > 0) setCached(searchCache, cacheKey, songs);
