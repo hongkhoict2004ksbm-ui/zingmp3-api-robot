@@ -89,26 +89,25 @@ async function searchTracks(query) {
   const cached = getCached(searchCache, cacheKey);
   if (cached) return cached;
 
-  let songs = [];
-  try {
-    const response = await scdl.search({ query, resourceType: "tracks", limit: 10 });
-    const collection = Array.isArray(response) ? response : response?.collection;
-    if (Array.isArray(collection)) {
-      songs = collection
+  const scPromise = scdl.search({ query, resourceType: "tracks", limit: 5 })
+    .then((response) => {
+      const collection = Array.isArray(response) ? response : response?.collection;
+      if (!Array.isArray(collection)) return [];
+      return collection
         .filter((item) => item && item.streamable !== false)
         .map(trackToSong)
         .filter(Boolean)
-        .slice(0, 3);
-    }
-  } catch (err) {
-    console.error("SoundCloud search error:", err.message);
-  }
+        .slice(0, 2); // Lấy tối đa 2 bài SoundCloud
+    })
+    .catch(() => []);
 
-  // Nếu SoundCloud không có bài hoặc trả về ít kết quả -> Tìm thêm từ YouTube
-  if (songs.length < 2) {
-    const ytSongs = await searchYoutube(query, 5 - songs.length);
-    songs = songs.concat(ytSongs);
-  }
+  // Luôn gọi tìm kiếm YouTube song song (lấy 3 bài)
+  const ytPromise = searchYoutube(query, 3);
+
+  const [scSongs, ytSongs] = await Promise.all([scPromise, ytPromise]);
+  
+  // Đưa kết quả YouTube lên đầu (hoặc đổi thành [...scSongs, ...ytSongs] nếu muốn SoundCloud trước)
+  const songs = [...ytSongs, ...scSongs];
 
   if (songs.length > 0) setCached(searchCache, cacheKey, songs);
   return songs;
