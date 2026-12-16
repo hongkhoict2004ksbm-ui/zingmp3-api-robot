@@ -72,14 +72,16 @@ function startYoutubeStream(req, res, rawId) {
   let settled = false;
   let headerSent = false;
 
-  const ytdlp = spawn("yt-dlp", [
+    const ytdlp = spawn("yt-dlp", [
     "-f", "bestaudio/best",
     "--no-playlist",
     "--no-warnings",
-    "--extractor-args", "youtube:player_client=android,web",
+    "--js-runtimes", "node",
+    "--extractor-args", "youtube:player_client=tv_embedded,ios,web",
     "-o", "-",
     videoUrl
   ]);
+
 
   const ffmpeg = spawn(ffmpegPath, [
     "-hide_banner", "-loglevel", "error",
