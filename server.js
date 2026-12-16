@@ -1,5 +1,6 @@
 "use strict";
 
+const { streamFromYoutube } = require('./youtube');
 const http = require("node:http");
 const { spawn } = require("node:child_process");
 const ffmpegPath = require("ffmpeg-static");
