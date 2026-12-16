@@ -1,10 +1,9 @@
 FROM node:18-slim
 
-# Cài đặt Python3 và yt-dlp (FFmpeg đã có sẵn qua gói npm ffmpeg-static)
+# Cài đặt Python3, pip và dùng pip cài đặt yt-dlp bản chuẩn
 RUN apt-get update && \
-    apt-get install -y python3 curl ca-certificates && \
-    curl -L https://github.com -o /usr/local/bin/yt-dlp && \
-    chmod a+rx /usr/local/bin/yt-dlp && \
+    apt-get install -y python3 python3-pip ca-certificates && \
+    pip3 install --no-cache-dir --break-system-packages yt-dlp && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -13,5 +12,5 @@ RUN npm install
 
 COPY . .
 
-EXPOSE 5555
+EXPOSE 10000
 CMD ["node", "server.js"]
