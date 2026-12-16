@@ -1,6 +1,6 @@
 "use strict";
 
-const { streamFromYoutube } = require('./youtube');
+const { searchYoutube, startYoutubeStream } = require("./youtube");
 const http = require("node:http");
 const { spawn } = require("node:child_process");
 const ffmpegPath = require("ffmpeg-static");
@@ -56,9 +56,15 @@ function publicBaseUrl(req) {
   return proto + "://" + host;
 }
 
-function trackId(value) {
-  const id = String(value || "").trim().replace(/^soundcloud:tracks:/, "");
-  if (!/^\d{1,20}$/.test(id)) throw new Error("Invalid SoundCloud track ID");
+function isYoutubeId(value) {
+  return /^yt_[a-zA-Z0-9_-]{6,20}$/.test(String(value || "").trim());
+}
+
+function normalizeTrackId(value) {
+  const raw = String(value || "").trim();
+  if (isYoutubeId(raw)) return raw;
+  const id = raw.replace(/^soundcloud:tracks:/, "");
+  if (!/^\d{1,20}$/.test(id)) throw new Error("Invalid Track ID");
   return id;
 }
 
@@ -83,22 +89,33 @@ async function searchTracks(query) {
   const cached = getCached(searchCache, cacheKey);
   if (cached) return cached;
 
-  const response = await scdl.search({ query, resourceType: "tracks", limit: 10 });
-  const collection = Array.isArray(response) ? response : response?.collection;
-  if (!Array.isArray(collection)) return [];
-  const songs = collection
-    // The endpoint itself searches tracks; some API responses omit `kind`.
-    .filter((item) => item && item.streamable !== false)
-    .map(trackToSong)
-    .filter(Boolean)
-    .slice(0, 5);
+  let songs = [];
+  try {
+    const response = await scdl.search({ query, resourceType: "tracks", limit: 10 });
+    const collection = Array.isArray(response) ? response : response?.collection;
+    if (Array.isArray(collection)) {
+      songs = collection
+        .filter((item) => item && item.streamable !== false)
+        .map(trackToSong)
+        .filter(Boolean)
+        .slice(0, 3);
+    }
+  } catch (err) {
+    console.error("SoundCloud search error:", err.message);
+  }
 
-  setCached(searchCache, cacheKey, songs);
+  // Nếu SoundCloud không có bài hoặc trả về ít kết quả -> Tìm thêm từ YouTube
+  if (songs.length < 2) {
+    const ytSongs = await searchYoutube(query, 5 - songs.length);
+    songs = songs.concat(ytSongs);
+  }
+
+  if (songs.length > 0) setCached(searchCache, cacheKey, songs);
   return songs;
 }
 
 async function getTrackInfo(id) {
-  const normalizedId = trackId(id);
+  const normalizedId = normalizeTrackId(id);
   const cached = getCached(trackInfoCache, normalizedId);
   if (cached) return cached;
 
@@ -120,7 +137,14 @@ async function getPlayableTrack(id) {
   return info;
 }
 
-function startMp3Stream(req, res, id) {
+function startMp3Stream(req, res, rawId) {
+  const id = normalizeTrackId(rawId);
+
+  // Điều hướng sang YouTube nếu ID có tiền tố yt_
+  if (isYoutubeId(id)) {
+    return startYoutubeStream(req, res, id);
+  }
+
   let source = null;
   let ffmpeg = null;
   let settled = false;
@@ -173,9 +197,7 @@ function startMp3Stream(req, res, id) {
       "-f", "mp3", "pipe:1",
     ], { stdio: ["pipe", "pipe", "pipe"] });
 
-    console.log("SoundCloud HLS byte stream ready for track " + trackId(id));
     source.on("error", fail);
-    source.on("end", () => console.log("SoundCloud HLS byte stream ended for track " + trackId(id)));
     ffmpeg.stdin.on("error", fail);
 
     ffmpeg.stdout.on("data", (chunk) => {
@@ -194,9 +216,7 @@ function startMp3Stream(req, res, id) {
     ffmpeg.on("close", (code) => {
       if (settled) return;
       settled = true;
-      console.log("SoundCloud FFmpeg exited for track " + trackId(id) + ", code=" + code);
       if (code !== 0) {
-        console.error("SoundCloud MP3 stream failed: FFmpeg exited with code " + code);
         if (!headerSent && !res.headersSent) {
           json(res, 502, { err: -1, msg: "Unable to transcode SoundCloud audio" });
         } else if (!res.writableEnded) {
@@ -212,17 +232,10 @@ function startMp3Stream(req, res, id) {
     });
 
     req.on("close", () => {
-      if (!settled) {
-        settled = true;
-        cleanup();
-      }
+      if (!settled) { settled = true; cleanup(); }
     });
-
     res.on("close", () => {
-      if (!res.writableEnded && !settled) {
-        settled = true;
-        cleanup();
-      }
+      if (!res.writableEnded && !settled) { settled = true; cleanup(); }
     });
 
     source.pipe(ffmpeg.stdin);
@@ -235,7 +248,7 @@ async function handler(req, res) {
     const path = requestUrl.pathname;
 
     if (path === "/" || path === "/health" || path === "/api/health") {
-      return json(res, 200, { ok: true, provider: "soundcloud-mp3-experimental" });
+      return json(res, 200, { ok: true, provider: "soundcloud-youtube-hybrid" });
     }
     if (!isAuthorized(req)) return json(res, 401, { err: -1, msg: "Unauthorized" });
 
@@ -247,14 +260,18 @@ async function handler(req, res) {
     }
 
     if (path === "/api/info-song") {
-      const info = await getTrackInfo(requestUrl.searchParams.get("id"));
+      const id = normalizeTrackId(requestUrl.searchParams.get("id"));
+      if (isYoutubeId(id)) {
+        return json(res, 200, { err: 0, msg: "Success", data: { encodeId: id, id, title: "YouTube Track" } });
+      }
+      const info = await getTrackInfo(id);
       const song = trackToSong(info);
       if (!song) return json(res, 404, { err: -1, msg: "SoundCloud track not found" });
       return json(res, 200, { err: 0, msg: "Success", data: song });
     }
 
     if (path === "/api/song") {
-      const id = trackId(requestUrl.searchParams.get("id"));
+      const id = normalizeTrackId(requestUrl.searchParams.get("id"));
       const streamUrl = publicBaseUrl(req) + "/api/audio?id=" + encodeURIComponent(id);
       return json(res, 200, { err: 0, msg: "Success", data: { "128": streamUrl } });
     }
@@ -265,7 +282,7 @@ async function handler(req, res) {
     }
 
     if (path === "/api/song/stream") {
-      const id = trackId(requestUrl.searchParams.get("id"));
+      const id = normalizeTrackId(requestUrl.searchParams.get("id"));
       const streamUrl = publicBaseUrl(req) + "/api/audio?id=" + encodeURIComponent(id);
       res.writeHead(302, { location: streamUrl, "cache-control": "no-store" });
       return res.end();
@@ -282,6 +299,6 @@ module.exports = handler;
 
 if (require.main === module) {
   http.createServer(handler).listen(PORT, "0.0.0.0", () => {
-    console.log("SoundCloud MP3 API listening on port " + PORT);
+    console.log("Hybrid SoundCloud + YouTube API listening on port " + PORT);
   });
 }
