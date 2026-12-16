@@ -3,22 +3,34 @@
 const { spawn } = require("node:child_process");
 const ffmpegPath = require("ffmpeg-static");
 
-// Tìm kiếm bài hát trên YouTube (trả về định dạng giống SoundCloud để robot hiểu)
 function searchYoutube(query, limit = 5) {
   return new Promise((resolve) => {
     const ytdlp = spawn("yt-dlp", [
       "--dump-json",
       "--flat-playlist",
       "--no-warnings",
+      "--no-check-certificates",
+      "--extractor-args", "youtube:player_client=android,web",
       `ytsearch${limit}:${query}`
     ]);
 
     let output = "";
+    let errOutput = "";
+
     ytdlp.stdout.on("data", (chunk) => {
       output += chunk.toString();
     });
 
-    ytdlp.on("close", () => {
+    ytdlp.stderr.on("data", (chunk) => {
+      errOutput += chunk.toString();
+    });
+
+    ytdlp.on("close", (code) => {
+      if (code !== 0 || !output.trim()) {
+        console.error("[YouTube Search Error] code:", code, "detail:", errOutput.trim());
+        return resolve([]);
+      }
+
       const songs = [];
       const lines = output.trim().split("\n");
       for (const line of lines) {
@@ -26,9 +38,9 @@ function searchYoutube(query, limit = 5) {
         try {
           const item = JSON.parse(line);
           if (item && item.id) {
-            // Gắn tiền tố "yt_" vào ID để server biết đây là nhạc YouTube
             const id = "yt_" + item.id;
             const thumb = item.thumbnails?.[0]?.url || "";
+            const watchUrl = ["https://youtube.com", "/watch?v=", item.id].join("");
             songs.push({
               encodeId: id,
               id,
@@ -37,22 +49,25 @@ function searchYoutube(query, limit = 5) {
               duration: Math.floor(Number(item.duration || 0)),
               thumbnail: thumb,
               thumbnailM: thumb,
-              sourceUrl: `https://youtube.com{item.id}`
+              sourceUrl: watchUrl
             });
           }
         } catch (_) {}
       }
+      console.log(`[YouTube Search OK] Tìm thấy ${songs.length} bài cho từ khóa: ${query}`);
       resolve(songs);
     });
 
-    ytdlp.on("error", () => resolve([]));
+    ytdlp.on("error", (err) => {
+      console.error("[YouTube Spawn Error] Không tìm thấy lệnh yt-dlp:", err.message);
+      resolve([]);
+    });
   });
 }
 
-// Phát nhạc từ YouTube bằng ID (đã bỏ tiền tố "yt_")
 function startYoutubeStream(req, res, rawId) {
   const videoId = String(rawId).replace(/^yt_/, "");
-  const videoUrl = `https://youtube.com{videoId}`;
+  const videoUrl = ["https://youtube.com", "/watch?v=", videoId].join("");
 
   let settled = false;
   let headerSent = false;
@@ -60,16 +75,17 @@ function startYoutubeStream(req, res, rawId) {
   const ytdlp = spawn("yt-dlp", [
     "-f", "bestaudio/best",
     "--no-playlist",
-    "-o", "-", // Xuất dữ liệu audio thô ra stdout
+    "--no-warnings",
+    "--extractor-args", "youtube:player_client=android,web",
+    "-o", "-",
     videoUrl
   ]);
 
-  // Chuyển đổi sang đúng chuẩn MP3 24kHz Mono mà robot đang dùng
   const ffmpeg = spawn(ffmpegPath, [
     "-hide_banner", "-loglevel", "error",
     "-i", "pipe:0",
     "-vn", "-ac", "1", "-ar", "24000",
-    "-codec:a", "libmp3lame", "-b:a", "128k",
+    "-codec:a", "libmp3lame", "-b:a", "96k",
     "-flush_packets", "1",
     "-f", "mp3", "pipe:1"
   ], { stdio: ["pipe", "pipe", "pipe"] });
@@ -82,7 +98,7 @@ function startYoutubeStream(req, res, rawId) {
   const fail = (err) => {
     if (settled) return;
     settled = true;
-    console.error("YouTube stream failed:", err?.message || err);
+    console.error("[YouTube Stream Error]:", err?.message || err);
     cleanup();
     if (!headerSent && !res.headersSent) {
       res.writeHead(502, { "content-type": "application/json" });
@@ -93,6 +109,7 @@ function startYoutubeStream(req, res, rawId) {
   };
 
   ytdlp.stdout.pipe(ffmpeg.stdin);
+  ytdlp.stderr.on("data", (d) => console.error("[yt-dlp stderr]:", d.toString().trim()));
   ytdlp.on("error", fail);
   ffmpeg.stdin.on("error", () => {});
   ffmpeg.on("error", fail);
