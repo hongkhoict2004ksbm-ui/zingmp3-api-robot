@@ -5,15 +5,17 @@ const ffmpegPath = require("ffmpeg-static");
 
 function searchYoutube(query, limit = 5) {
   return new Promise((resolve) => {
-    const ytdlp = spawn("yt-dlp", [
-      "--dump-json",
-      "--flat-playlist",
-      "--no-warnings",
-      "--no-check-certificates",
-      "--extractor-args", "youtube:player_client=android,web",
-      `ytsearch${limit}:${query}`
-    ]);
-
+  const ytdlp = spawn("yt-dlp", [
+    "--cookies", "cookies.txt",
+    "-f", "bestaudio/best",
+    "--no-playlist",
+    "--no-warnings",
+    "--js-runtimes", "node",
+    "--extractor-args", "youtube:player_client=web",
+    "-o", "-",
+    videoUrl
+  ]);
+    
     let output = "";
     let errOutput = "";
 
