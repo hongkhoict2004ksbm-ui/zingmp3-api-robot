@@ -8,7 +8,11 @@ function youtubeCookieArgs() {
   const cookiesFile = String(
     process.env.YOUTUBE_COOKIES_FILE || "/etc/secrets/www.youtube.com_cookies.txt"
   ).trim();
-  if (!cookiesFile || !fs.existsSync(cookiesFile)) return [];
+  if (!cookiesFile || !fs.existsSync(cookiesFile)) {
+    console.warn("[YouTube] Cookie secret file not found; starting without cookies");
+    return [];
+  }
+  console.log("[YouTube] Cookie secret file detected; passing cookies to yt-dlp");
   return ["--cookies", cookiesFile];
 }
 
