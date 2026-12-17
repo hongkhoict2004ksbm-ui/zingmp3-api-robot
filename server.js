@@ -1,6 +1,5 @@
 "use strict";
 
-const { searchYoutube, startYoutubeStream } = require("./youtube");
 const http = require("node:http");
 const { spawn } = require("node:child_process");
 const ffmpegPath = require("ffmpeg-static");
@@ -56,13 +55,8 @@ function publicBaseUrl(req) {
   return proto + "://" + host;
 }
 
-function isYoutubeId(value) {
-  return /^yt_[a-zA-Z0-9_-]{6,20}$/.test(String(value || "").trim());
-}
-
 function normalizeTrackId(value) {
   const raw = String(value || "").trim();
-  if (isYoutubeId(raw)) return raw;
   const id = raw.replace(/^soundcloud:tracks:/, "");
   if (!/^\d{1,20}$/.test(id)) throw new Error("Invalid Track ID");
   return id;
@@ -89,39 +83,21 @@ async function searchTracks(query) {
   const cached = getCached(searchCache, cacheKey);
   if (cached) return cached;
 
-  const scPromise = scdl.search({ query, resourceType: "tracks", limit: 5 })
-    .then((response) => {
-      const collection = Array.isArray(response) ? response : response?.collection;
-      if (!Array.isArray(collection)) return [];
-      return collection
-        .filter((item) => item && item.streamable !== false)
+  let songs = [];
+  try {
+    const response = await scdl.search({ query, resourceType: "tracks", limit: 20 });
+    const collection = Array.isArray(response) ? response : response?.collection;
+    if (Array.isArray(collection)) {
+      songs = collection
+        .filter((item) => item && item.streamable !== false && Number(item.duration) >= 60000)
         .map(trackToSong)
         .filter(Boolean)
-        .slice(0, 2);
-    })
-    .catch((error) => {
-      console.error("[SoundCloud Search Error]:", error?.message || error);
-      return [];
-    });
-
-  const ytPromise = searchYoutube(query, 3);
-
-  // Keep one provider's failure from discarding successful results from the other.
-  const [ytResult, scResult] = await Promise.allSettled([ytPromise, scPromise]);
-  const ytSongs = ytResult.status === "fulfilled" && Array.isArray(ytResult.value)
-    ? ytResult.value
-    : [];
-  const scSongs = scResult.status === "fulfilled" && Array.isArray(scResult.value)
-    ? scResult.value
-    : [];
-  if (ytResult.status === "rejected") {
-    console.error("YouTube search failed:", ytResult.reason?.message || ytResult.reason);
+        .slice(0, 5);
+    }
+    console.log(`[SoundCloud Search OK] query='${query}', full_tracks=${songs.length}`);
+  } catch (error) {
+    console.error("[SoundCloud Search Error]:", error?.message || error);
   }
-  if (scResult.status === "rejected") {
-    console.error("SoundCloud search failed:", scResult.reason?.message || scResult.reason);
-  }
-  // Prefer SoundCloud entries: they can be streamed by this API on Vercel too.
-  const songs = [...scSongs, ...ytSongs];
 
   if (songs.length > 0) setCached(searchCache, cacheKey, songs);
   return songs;
@@ -152,11 +128,6 @@ async function getPlayableTrack(id) {
 
 function startMp3Stream(req, res, rawId) {
   const id = normalizeTrackId(rawId);
-
-  // Điều hướng sang YouTube nếu ID có tiền tố yt_
-  if (isYoutubeId(id)) {
-    return startYoutubeStream(req, res, id);
-  }
 
   let source = null;
   let ffmpeg = null;
@@ -258,7 +229,7 @@ async function handler(req, res) {
     const path = requestUrl.pathname;
 
     if (path === "/" || path === "/health" || path === "/api/health") {
-      return json(res, 200, { ok: true, provider: "soundcloud-youtube-hybrid" });
+      return json(res, 200, { ok: true, provider: "soundcloud-only" });
     }
     if (!isAuthorized(req)) return json(res, 401, { err: -1, msg: "Unauthorized" });
 
@@ -271,9 +242,6 @@ async function handler(req, res) {
 
     if (path === "/api/info-song") {
       const id = normalizeTrackId(requestUrl.searchParams.get("id"));
-      if (isYoutubeId(id)) {
-        return json(res, 200, { err: 0, msg: "Success", data: { encodeId: id, id, title: "YouTube Track" } });
-      }
       const info = await getTrackInfo(id);
       const song = trackToSong(info);
       if (!song) return json(res, 404, { err: -1, msg: "SoundCloud track not found" });
@@ -309,6 +277,6 @@ module.exports = handler;
 
 if (require.main === module) {
   http.createServer(handler).listen(PORT, "0.0.0.0", () => {
-    console.log("Hybrid SoundCloud + YouTube API listening on port " + PORT);
+    console.log("SoundCloud music API listening on port " + PORT);
   });
 }
