@@ -2,18 +2,39 @@
 
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const ffmpegPath = require("ffmpeg-static");
 
-function youtubeCookieArgs() {
+function createYoutubeCookieConfig() {
   const cookiesFile = String(
     process.env.YOUTUBE_COOKIES_FILE || "/etc/secrets/cookies.txt"
   ).trim();
   if (!cookiesFile || !fs.existsSync(cookiesFile)) {
     console.warn("[YouTube] Cookie secret file not found; starting without cookies");
-    return [];
+    return { args: [], cleanup: () => {} };
   }
-  console.log("[YouTube] Cookie secret file detected; passing cookies to yt-dlp");
-  return ["--cookies", cookiesFile];
+
+  let tempDir;
+  try {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "otto-yt-cookies-"));
+    const writableCookieFile = path.join(tempDir, "cookies.txt");
+    fs.copyFileSync(cookiesFile, writableCookieFile);
+    fs.chmodSync(writableCookieFile, 0o600);
+    console.log("[YouTube] Cookie secret file detected; using a private writable copy");
+    return {
+      args: ["--cookies", writableCookieFile],
+      cleanup: () => {
+        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+      },
+    };
+  } catch (error) {
+    if (tempDir) {
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+    }
+    console.error("[YouTube] Could not prepare cookie file:", error?.message || error);
+    return { args: [], cleanup: () => {} };
+  }
 }
 
 function searchYoutube(query, limit = 5) {
@@ -22,10 +43,18 @@ function searchYoutube(query, limit = 5) {
     const safeLimit = Math.max(1, Math.min(10, Number.parseInt(limit, 10) || 5));
     if (!cleanQuery) return resolve([]);
 
+    const cookieConfig = createYoutubeCookieConfig();
+    let cleaned = false;
+    const cleanupCookies = () => {
+      if (cleaned) return;
+      cleaned = true;
+      cookieConfig.cleanup();
+    };
+
     let ytdlp;
     try {
       ytdlp = spawn("yt-dlp", [
-        ...youtubeCookieArgs(),
+        ...cookieConfig.args,
         "--flat-playlist",
         "--dump-json",
         "--no-warnings",
@@ -35,6 +64,7 @@ function searchYoutube(query, limit = 5) {
         `ytsearch${safeLimit}:${cleanQuery}`,
       ], { stdio: ["ignore", "pipe", "pipe"] });
     } catch (err) {
+      cleanupCookies();
       console.error("[YouTube Search Error] Could not start yt-dlp:", err.message);
       return resolve([]);
     }
@@ -50,10 +80,12 @@ function searchYoutube(query, limit = 5) {
       if (errOutput.length < 16 * 1024) errOutput += chunk;
     });
     ytdlp.on("error", (err) => {
+      cleanupCookies();
       console.error("[YouTube Search Error] yt-dlp unavailable:", err.message);
       resolve([]);
     });
     ytdlp.on("close", (code) => {
+      cleanupCookies();
       if (code !== 0 || !output.trim()) {
         console.error("[YouTube Search Error] code:", code, "detail:", errOutput.trim());
         return resolve([]);
@@ -101,6 +133,7 @@ function startYoutubeStream(req, res, rawId) {
   }
 
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const cookieConfig = createYoutubeCookieConfig();
   let settled = false;
   let headerSent = false;
   let ytdlp;
@@ -109,6 +142,7 @@ function startYoutubeStream(req, res, rawId) {
   const cleanup = () => {
     if (ytdlp && !ytdlp.killed) ytdlp.kill("SIGKILL");
     if (ffmpeg && !ffmpeg.killed) ffmpeg.kill("SIGKILL");
+    cookieConfig.cleanup();
   };
 
   const fail = (err) => {
@@ -126,7 +160,7 @@ function startYoutubeStream(req, res, rawId) {
 
   try {
     ytdlp = spawn("yt-dlp", [
-      ...youtubeCookieArgs(),
+      ...cookieConfig.args,
       "-f", "bestaudio/best",
       "--no-playlist",
       "--no-warnings",
@@ -151,6 +185,7 @@ function startYoutubeStream(req, res, rawId) {
   ytdlp.stderr.on("data", (chunk) => console.error("[yt-dlp stderr]:", chunk.toString().trim()));
   ytdlp.on("error", fail);
   ytdlp.on("close", (code) => {
+    cookieConfig.cleanup();
     if (!settled && code !== 0) {
       fail(new Error(`yt-dlp exited with code ${code}`));
     }
