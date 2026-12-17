@@ -1,7 +1,16 @@
 "use strict";
 
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
 const ffmpegPath = require("ffmpeg-static");
+
+function youtubeCookieArgs() {
+  const cookiesFile = String(
+    process.env.YOUTUBE_COOKIES_FILE || "/etc/secrets/www.youtube.com_cookies.txt"
+  ).trim();
+  if (!cookiesFile || !fs.existsSync(cookiesFile)) return [];
+  return ["--cookies", cookiesFile];
+}
 
 function searchYoutube(query, limit = 5) {
   return new Promise((resolve) => {
@@ -12,6 +21,7 @@ function searchYoutube(query, limit = 5) {
     let ytdlp;
     try {
       ytdlp = spawn("yt-dlp", [
+        ...youtubeCookieArgs(),
         "--flat-playlist",
         "--dump-json",
         "--no-warnings",
@@ -112,6 +122,7 @@ function startYoutubeStream(req, res, rawId) {
 
   try {
     ytdlp = spawn("yt-dlp", [
+      ...youtubeCookieArgs(),
       "-f", "bestaudio/best",
       "--no-playlist",
       "--no-warnings",
