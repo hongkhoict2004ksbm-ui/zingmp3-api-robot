@@ -116,7 +116,6 @@ function startYoutubeStream(req, res, rawId) {
       "--no-playlist",
       "--no-warnings",
       "--js-runtimes", "node",
-      "--extractor-args", "youtube:player_client=tv_embedded,ios,web",
       "-o", "-",
       videoUrl,
     ], { stdio: ["ignore", "pipe", "pipe"] });
