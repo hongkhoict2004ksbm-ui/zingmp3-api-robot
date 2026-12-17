@@ -99,12 +99,29 @@ async function searchTracks(query) {
         .filter(Boolean)
         .slice(0, 2);
     })
-    .catch(() => []);
+    .catch((error) => {
+      console.error("[SoundCloud Search Error]:", error?.message || error);
+      return [];
+    });
 
   const ytPromise = searchYoutube(query, 3);
 
-  const [ytSongs, scSongs] = await Promise.all([ytPromise, scPromise]);
-  const songs = [...ytSongs, ...scSongs];
+  // Keep one provider's failure from discarding successful results from the other.
+  const [ytResult, scResult] = await Promise.allSettled([ytPromise, scPromise]);
+  const ytSongs = ytResult.status === "fulfilled" && Array.isArray(ytResult.value)
+    ? ytResult.value
+    : [];
+  const scSongs = scResult.status === "fulfilled" && Array.isArray(scResult.value)
+    ? scResult.value
+    : [];
+  if (ytResult.status === "rejected") {
+    console.error("YouTube search failed:", ytResult.reason?.message || ytResult.reason);
+  }
+  if (scResult.status === "rejected") {
+    console.error("SoundCloud search failed:", scResult.reason?.message || scResult.reason);
+  }
+  // Prefer SoundCloud entries: they can be streamed by this API on Vercel too.
+  const songs = [...scSongs, ...ytSongs];
 
   if (songs.length > 0) setCached(searchCache, cacheKey, songs);
   return songs;
@@ -227,9 +244,6 @@ function startMp3Stream(req, res, rawId) {
       if (!res.writableEnded) res.end();
     });
 
-    req.on("close", () => {
-      if (!settled) { settled = true; cleanup(); }
-    });
     res.on("close", () => {
       if (!res.writableEnded && !settled) { settled = true; cleanup(); }
     });
